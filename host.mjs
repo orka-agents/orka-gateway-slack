@@ -12,6 +12,7 @@ const AUDIENCE_TIMEOUT_MS = 1_200;
 const SEND_TIMEOUT_MS = 8_000;
 const MAX_TIMEOUT_MS = 15_000;
 const CLOSE_GRACE_MS = 1_000;
+const MAX_OUTSTANDING_SENDS = 128;
 const HTTP_LIMITS = Object.freeze({ headersTimeout: 10_000, requestTimeout: 60_000 });
 const TLS_LIMITS = Object.freeze({ ...HTTP_LIMITS, handshakeTimeout: 10_000 });
 
@@ -31,10 +32,13 @@ function requireTimeout(value, name) {
   }
 }
 
-async function withDeadline(operation, timeoutMs, message) {
+async function withDeadline(operation, timeoutMs, message, onLateSuccess) {
   let timer;
   const expired = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    timer = setTimeout(() => {
+      if (onLateSuccess) operation.then(onLateSuccess).catch(ignore);
+      reject(new Error(message));
+    }, timeoutMs);
   });
   try {
     return await Promise.race([operation, expired]);
@@ -72,6 +76,27 @@ function createOperations() {
   return Object.freeze({ guard, stop, drain });
 }
 
+function createSends(limit) {
+  const outstanding = new Set();
+
+  function track(send) {
+    if (outstanding.size >= limit) {
+      throw Object.assign(new Error('slack_send_capacity'), { definitelyNotSent: true });
+    }
+    const running = send();
+    const forget = () => { outstanding.delete(running); };
+    outstanding.add(running);
+    running.then(forget, forget);
+    return running;
+  }
+
+  async function drain(graceMs) {
+    await withDeadline(Promise.allSettled(outstanding), graceMs, 'slack_send_unsettled').catch(ignore);
+  }
+
+  return Object.freeze({ track, drain });
+}
+
 function createServer(options, handler) {
   const { loopback = false, tls, host, port } = options ?? {};
   if (!Number.isInteger(port) || port < 0 || port > 65_535) {
@@ -94,7 +119,7 @@ function createServer(options, handler) {
   return { server: https.createServer({ ...TLS_LIMITS, ...tls, minVersion }, handler), host, port };
 }
 
-function createHost({ adapter, transport: transportOptions, ledgerFile, blockedTerms, register, verify }) {
+function createHost({ adapter, sends, transport: transportOptions, ledgerFile, blockedTerms, register, verify }) {
   const operations = createOperations();
   const transport = createTransport(transportOptions);
   const ledger = new Ledger(ledgerFile);
@@ -151,8 +176,9 @@ function createHost({ adapter, transport: transportOptions, ledgerFile, blockedT
       ? Promise.resolve()
       : new Promise((resolve) => { server.close(resolve); });
     await operations.drain();
-    ledger.close();
     const timer = setTimeout(() => server?.closeAllConnections(), CLOSE_GRACE_MS);
+    await sends.drain(CLOSE_GRACE_MS);
+    ledger.close();
     await disconnected;
     clearTimeout(timer);
   }
@@ -195,13 +221,20 @@ export function createSlackChat({
   requireTimeout(sendTimeoutMs, 'sendTimeoutMs');
   requireSlackApp(app, client);
   const slack = createSlackAdapter({ teamId, appId, botUserId, channelId, allowedUserIds, client });
+  const sends = createSends(MAX_OUTSTANDING_SENDS);
   const adapter = Object.freeze({
     normalize: slack.normalize,
     audience: (event) => withDeadline(slack.audience(event), audienceTimeoutMs, 'slack_audience_unknown'),
-    send: (event, delivery) => withDeadline(slack.send(event, delivery), sendTimeoutMs, 'slack_send_unknown'),
+    send: async (event, delivery, onLateSuccess) => withDeadline(
+      sends.track(() => slack.send(event, delivery)),
+      sendTimeoutMs,
+      'slack_send_unknown',
+      onLateSuccess,
+    ),
   });
   return createHost({
     adapter,
+    sends,
     transport: { timeoutMs: 1200, ...transport },
     verify: () => requireSlackApp(app, client),
     ledgerFile,

@@ -193,6 +193,39 @@ test('parseDelivery bounds metadata', () => {
   rejects(() => parse({ metadata: { trace: 'a\nb' } }), 'invalid_characters', 'metadata');
 });
 
+test('metadata accepts only exact spellings of the reply gate', () => {
+  const exact = { orkaReplyGate: 'checked-v1' };
+  for (const action of [parse, encode]) {
+    assert.deepEqual(action({ metadata: exact }).metadata, exact);
+    assert.deepEqual(action({ metadata: { orkaReplyGate: 'unchecked' } }).metadata, { orkaReplyGate: 'unchecked' });
+    for (const space of [' ', '\t', '\r\n', '\u0085', ' ', ' ', '　']) {
+      for (const pad of [(value) => `${space}${value}`, (value) => `${value}${space}`]) {
+        const key = pad('orkaReplyGate');
+        const value = pad('checked-v1');
+        rejects(() => action({ metadata: { [key]: 'checked-v1' } }), 'invalid_key', 'metadata');
+        rejects(() => action({ metadata: { [key]: value } }), 'invalid_key', 'metadata');
+        rejects(() => action({ metadata: { orkaReplyGate: value } }), 'invalid_characters', 'metadata');
+      }
+    }
+    rejects(() => action({ metadata: { orkaReplyGate: ' ' } }), 'invalid_characters', 'metadata');
+    rejects(() => action({ metadata: { ...exact, ' orkaReplyGate': 'checked-v1' } }), 'invalid_key', 'metadata');
+    rejects(() => action({ metadata: { ' orkaReplyGate': 'checked-v1', ...exact } }), 'invalid_key', 'metadata');
+  }
+});
+
+test('metadata still normalizes other entries beside the reply gate', () => {
+  for (const action of [parse, encode]) {
+    assert.deepEqual(action({
+      metadata: { ' trace ': ' checked-v1 ', orkaReplyGate: 'checked-v1', ' note': '' },
+    }).metadata, { note: '', orkaReplyGate: 'checked-v1', trace: 'checked-v1' });
+    rejects(() => action({
+      metadata: { orkaReplyGate: 'checked-v1', trace: 'a', ' trace ': 'b' },
+    }), 'duplicate_field', 'metadata');
+  }
+  rejects(() => encode({ metadata: { orkaReplyGate: 1 } }), 'invalid_type', 'metadata');
+  rejects(() => parse({ metadata: { orkaReplyGate: 'v'.repeat(257) } }), 'too_long', 'metadata');
+});
+
 test('encodeEvent emits deterministic normalized JSON', () => {
   const encoded = encodeEvent({
     metadata: { zeta: ' 2 ', alpha: '1' },

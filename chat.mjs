@@ -55,7 +55,10 @@ export function createChat({ adapter, transport, ledger, blockedTerms = [] }) {
       if (claim.state === 'delivered') return receipt('delivered', claim.providerMessageId);
       if (claim.state !== 'claimed') return refuse('outcome_unknown');
       const route = ledger.route(delivery);
-      if (!route) return refuse('target_unavailable');
+      if (!route) {
+        ledger.release(delivery);
+        return refuse('target_unavailable');
+      }
       try {
         if (await adapter.audience(route) !== true) return refuse('permission_denied');
       } catch {
@@ -64,7 +67,7 @@ export function createChat({ adapter, transport, ledger, blockedTerms = [] }) {
       }
       let providerId;
       try {
-        providerId = await adapter.send(route, delivery);
+        providerId = await adapter.send(route, delivery, (id) => ledger.complete(delivery, id));
       } catch (error) {
         if (error?.definitelyNotSent !== true) return refuse('outcome_unknown');
         ledger.release(delivery);

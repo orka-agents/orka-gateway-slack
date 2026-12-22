@@ -116,15 +116,26 @@ function assertNotDelivered(result) {
   assert.notEqual(result.body.status, 'delivered');
 }
 
+function assertOutcomeUnknown(result) {
+  assert.deepEqual(result.body, {
+    status: 'nonRetryableError',
+    message: 'delivery outcome is unknown',
+  });
+}
+
+function postedMessage(request, ts) {
+  return {
+    ok: true,
+    channel: request.channel,
+    ts,
+    message: { thread_ts: request.thread_ts },
+  };
+}
+
 function slackApp({ members = [...SLACK_USERS, SLACK_BOT], postMessage, ...overrides } = {}) {
   const listeners = new Map();
   const posts = [];
-  const send = postMessage ?? (async (request) => ({
-    ok: true,
-    channel: request.channel,
-    ts: '1700000000.000200',
-    message: { thread_ts: request.thread_ts },
-  }));
+  const send = postMessage ?? (async (request) => postedMessage(request, '1700000000.000200'));
   const room = {
     id: SLACK_ROOM,
     is_private: true,
@@ -256,7 +267,7 @@ test('a definite Slack rejection hides its cause and permits redelivery', async 
           code: 'slack_webapi_rate_limited_error',
         });
       }
-      return { ok: true, channel: request.channel, ts: '1700000000.000400' };
+      return postedMessage(request, '1700000000.000400');
     },
   });
   const deliver = await start(slackChat(options, app));
@@ -302,7 +313,7 @@ test('close waits for the active send and keeps its receipt', async (t) => {
     postMessage: async (request) => {
       entered.resolve();
       await release.promise;
-      return { ok: true, channel: request.channel, ts: '1700000000.000300' };
+      return postedMessage(request, '1700000000.000300');
     },
   });
   const host = slackChat(options, app);
@@ -329,6 +340,105 @@ test('close waits for the active send and keeps its receipt', async (t) => {
   const redeliver = await start(slackChat(options, restarted));
   assert.deepEqual((await redeliver(delivery)).body, receipt);
   assert.equal(restarted.posts.length, 0);
+});
+
+for (const [name, settle] of Object.entries({
+  accepted: (release) => release.resolve(),
+  rejected: (release) => release.reject(Object.assign(new Error('synthetic provider detail'), {
+    code: 'slack_webapi_rate_limited_error',
+  })),
+})) {
+  test(`close waits for a timed-out send that is later ${name} and never repeats it`, async (t) => {
+    const { options, orka, start } = await fixture(t);
+    const release = Promise.withResolvers();
+    const app = slackApp({
+      postMessage: async (request) => {
+        await release.promise;
+        return postedMessage(request, '1700000000.000500');
+      },
+    });
+    const host = slackChat(options, app, { sendTimeoutMs: 50 });
+    const deliver = await start(host);
+    await app.emit(slackMention());
+    const delivery = deliveryFor(orka.events[0]);
+    assertOutcomeUnknown(await deliver(delivery));
+
+    let closed = false;
+    const closing = host.close().then(() => { closed = true; });
+    await delay(50);
+    assert.equal(closed, false);
+    settle(release);
+    await Promise.race([closing, delay(500)]);
+    assert.equal(closed, true);
+    assert.equal(app.posts.length, 1);
+
+    const restarted = slackApp();
+    const redeliver = await start(slackChat(options, restarted));
+    const replay = await redeliver(delivery);
+    if (name === 'accepted') {
+      assert.deepEqual(replay.body, { status: 'delivered', providerMessageId: '1700000000.000500' });
+    } else {
+      assertOutcomeUnknown(replay);
+    }
+    assert.equal(restarted.posts.length, 0);
+  });
+}
+
+test('close stops waiting for a send that never settles', async (t) => {
+  const { options, orka, start } = await fixture(t);
+  const app = slackApp({ postMessage: () => new Promise(() => {}) });
+  const host = slackChat(options, app, { sendTimeoutMs: 50 });
+  const deliver = await start(host);
+  await app.emit(slackMention());
+  assertOutcomeUnknown(await deliver(deliveryFor(orka.events[0])));
+
+  let closed = false;
+  const closing = host.close().then(() => { closed = true; });
+  await delay(50);
+  assert.equal(closed, false);
+  await Promise.race([closing, delay(5_000, undefined, { ref: false })]);
+  assert.equal(closed, true);
+});
+
+test('unsettled sends are capped and a refused send can be redelivered', async (t) => {
+  const limit = 128;
+  const { options, orka, start } = await fixture(t);
+  const release = Promise.withResolvers();
+  const app = slackApp({
+    postMessage: async (request) => {
+      await release.promise;
+      return postedMessage(request, '1700000000.000600');
+    },
+  });
+  const deliver = await start(slackChat(options, app, { sendTimeoutMs: 10 }));
+  const deliveries = [];
+  for (let index = 0; index <= limit; index += 1) {
+    const body = slackMention();
+    body.event.ts = `${Math.floor(Date.now() / 1000)}.${String(index).padStart(6, '0')}`;
+    await app.emit(body);
+    const id = `gdl-synthetic-${index}`;
+    deliveries.push(deliveryFor(orka.events[index], { deliveryId: id, idempotencyId: id }));
+  }
+  const refused = deliveries.pop();
+  for (const delivery of deliveries) assertOutcomeUnknown(await deliver(delivery));
+  assert.equal(app.posts.length, limit);
+
+  assert.deepEqual((await deliver(refused)).body, {
+    status: 'retryableError',
+    message: 'provider is unavailable',
+  });
+  assert.equal(app.posts.length, limit);
+
+  release.resolve();
+  assert.deepEqual((await deliver(refused)).body, {
+    status: 'delivered',
+    providerMessageId: '1700000000.000600',
+  });
+  assert.deepEqual((await deliver(deliveries[0])).body, {
+    status: 'delivered',
+    providerMessageId: '1700000000.000600',
+  });
+  assert.equal(app.posts.length, limit + 1);
 });
 
 test('close works before listen and stops ingestion', async (t) => {
@@ -449,4 +559,32 @@ test('pinned Bolt HTTP receiver and Web API support checked mode without a works
   t.after(() => host.close());
   app.error(async () => {});
   await assert.rejects(host.listen({ loopback: true, port: 0 }), TypeError);
+});
+
+test('shutdown closes a connection with an unfinished request body', async (t) => {
+  const { options, token, track } = await fixture(t);
+  options.transport.timeoutMs = 10_000;
+  const host = track(slackChat(options, slackApp()));
+  const { address, port } = await host.listen({ loopback: true, port: 0 });
+  const request = http.request({
+    host: address, port, agent: false, path: '/v1/deliveries', method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      'Content-Length': 64,
+      Expect: '100-continue',
+    },
+  });
+  const closed = new Promise((resolve) => request.once('close', resolve));
+  request.on('error', () => {});
+  try {
+    const ready = once(request, 'continue');
+    request.flushHeaders();
+    await ready;
+    request.write('{');
+    const finished = Promise.all([host.close(), closed]).then(() => true);
+    assert.equal(await Promise.race([finished, delay(5000, false, { ref: false })]), true);
+  } finally {
+    request.destroy();
+  }
 });

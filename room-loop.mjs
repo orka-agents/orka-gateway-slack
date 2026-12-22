@@ -20,12 +20,19 @@ const transport = {
 const chat = createChat({adapter:room.createAdapter(),ledger,transport});
 emit(capabilities());
 assert.equal((await chat.ingest(room.question())).status,'accepted');
-for (let i=0;i<2;i++) {
- const d = parseDelivery(Buffer.from(JSON.stringify(await read())));
- const r = await chat.deliver(d);
- assert.equal(r.status,'delivered');
- assert.deepEqual(await chat.deliver(d),r);
- emit(r);
+let progress;
+for (const kind of ['message', 'final']) {
+  const delivery = parseDelivery(Buffer.from(JSON.stringify(await read())));
+  assert.equal(delivery.kind, kind);
+  const receipt = await chat.deliver(delivery);
+  assert.equal(receipt.status, 'delivered');
+  assert.deepEqual(await chat.deliver(delivery), receipt);
+  if (kind === 'message') {
+    progress = { delivery, receipt };
+  } else {
+    assert.deepEqual(await chat.deliver(progress.delivery), progress.receipt);
+    assert.equal(room.posts.length, 2);
+  }
+  emit(receipt);
 }
-assert.equal(room.posts.length,2);
 ledger.close();

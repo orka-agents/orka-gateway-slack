@@ -610,3 +610,23 @@ describe('Slack two-way flow', () => {
     assert.deepEqual(room.posts[0].destination, room.destination(body));
   });
 });
+
+test('releases a claim when its route expires before the audience check', async () => {
+  const delivery = { originatingEventId: 'expired', text: ANSWER, metadata: CHECKED };
+  const calls = [];
+  const chat = createChat({
+    adapter: {
+      audience() { calls.push('audience'); },
+      send() { calls.push('send'); },
+    },
+    ledger: {
+      claim() { return { state: 'claimed' }; },
+      route() { return null; },
+      release(request) { calls.push(request); },
+    },
+    transport: { handler: (deliver) => deliver },
+  });
+  const result = await chat.deliver(delivery);
+  assert.equal(result.status, 'nonRetryableError');
+  assert.deepEqual(calls, [delivery]);
+});

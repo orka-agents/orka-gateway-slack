@@ -291,15 +291,24 @@ orka gateway deliveries list --gateway ops-room
 | `provider denied the delivery` | The marker, text or membership check failed. Fix the cause and ask again. |
 | `delivery target is unavailable` | Membership could not be read, or the adapter has no matching route. Check Slack access and the ledger. |
 | `provider is unavailable` | Slack rejected the post. Check scopes, bot membership and rate limits. Orka retries. |
-| `delivery outcome is unknown` | The adapter will not post this delivery. Look in the channel, and ask again if the reply is missing. |
+| `delivery outcome is unknown` | Slack may still complete the original request. The adapter will not repeat it. Check the thread before requesting another reply. |
 
 A reply withheld because of membership stays withheld after the membership is corrected.
 `orka gateway deliveries retry` reuses the same delivery ID, so it cannot force a second post.
 
 ## Ledger
 
-The ledger is a SQLite file with owner-only permissions. It records each send before
+Use a dedicated SQLite file in a local directory only the adapter account can write.
+The host creates the file with mode `0600`. It refuses a different owner or mode, a
+symbolic link or a file with multiple hard links. Use a filesystem that supports POSIX
+ownership and permissions. The ledger records each send before
 contacting Slack, so a crash or lost response can lose a reply but does not repeat it.
+
+A send timeout leaves the original request in doubt. The host tracks up to 128
+outstanding sends and records a late confirmation while the ledger is open. On shutdown
+it waits up to one extra second for outstanding sends. Slack can still finish a request
+after shutdown. Without a confirmed receipt the original claim stays blocked to prevent
+a second post. Keep a finite timeout on the Slack Web API client.
 
 - It accepts sends for 72 hours after a question and keeps records for 30 days.
 - It holds up to 100,000 questions and 200,000 deliveries, then refuses new ones.

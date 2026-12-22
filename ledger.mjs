@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, openSync } from 'node:fs';
+import { closeSync, lstatSync, openSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+
+import { normalizeTimestamp } from './protocol.mjs';
 
 const PROTOCOL_VERSION = 'orka.gateway.v1';
 const SCHEMA_VERSION = 1;
@@ -10,6 +12,8 @@ const MAX_FUTURE_SKEW_MS = 30 * 1000;
 const MAX_IDENTITY_BYTES = 256;
 const MAX_METADATA_ENTRIES = 32;
 const BUSY_TIMEOUT_MS = 2000;
+const FILE_MODE = 0o600;
+const PERMISSION_BITS = 0o7777;
 const TERMINAL_KINDS = new Set(['final', 'error']);
 const TEXT_LIMITS = new Map([
   ['message', 16 * 1024],
@@ -32,7 +36,6 @@ const EVENT_FIELDS = new Set([
 ]);
 const SENDER_FIELDS = new Set(['id', 'displayName']);
 const METADATA_KEY = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
-const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const CONTROL = /\p{Cc}/u;
 const TEXT_CONTROL = /[^\P{Cc}\n\r\t]/u;
 
@@ -64,6 +67,13 @@ const SCHEMA = `
   CREATE INDEX deliveries_event_id ON deliveries (event_id, terminal);
   PRAGMA user_version = ${SCHEMA_VERSION};
 `;
+const SCHEMA_OBJECTS = [
+  'meta',
+  'routes',
+  'routes_occurred_at',
+  'deliveries',
+  'deliveries_event_id',
+];
 
 export const ROUTE_TTL_MS = 72 * HOUR_MS;
 export const RETENTION_MS = 30 * 24 * HOUR_MS;
@@ -112,10 +122,12 @@ function requireDelivery(condition) {
 }
 
 function timestamp(value) {
-  requireEvent(typeof value === 'string' && TIMESTAMP.test(value));
-  const milliseconds = Date.parse(value);
-  requireEvent(Number.isSafeInteger(milliseconds));
-  return milliseconds;
+  requireEvent(typeof value === 'string');
+  try {
+    return Date.parse(normalizeTimestamp(value, 'timestamp'));
+  } catch {
+    throw new LedgerError('event_invalid', 'gateway event is invalid');
+  }
 }
 
 function normalizeMetadata(metadata) {
@@ -212,6 +224,31 @@ function freezeRoute(route) {
   return Object.freeze(route);
 }
 
+function createFile(path) {
+  try {
+    closeSync(openSync(path, 'wx', FILE_MODE));
+  } catch (error) {
+    if (error.code !== 'EEXIST') {
+      throw error;
+    }
+  }
+}
+
+function requirePrivateFile(path) {
+  const stats = lstatSync(path);
+  if (
+    !stats.isFile() ||
+    stats.nlink !== 1 ||
+    stats.uid !== process.geteuid() ||
+    (stats.mode & PERMISSION_BITS) !== FILE_MODE
+  ) {
+    throw new LedgerError(
+      'file_unsafe',
+      'ledger requires a regular file with one link, mode 0600 and the current owner',
+    );
+  }
+}
+
 function openDatabase(filename) {
   if (
     typeof filename !== 'string' ||
@@ -223,7 +260,8 @@ function openDatabase(filename) {
     throw new LedgerError('filename_invalid', 'ledger requires a durable database file');
   }
   const path = resolve(filename);
-  closeSync(openSync(path, 'a', 0o600));
+  createFile(path);
+  requirePrivateFile(path);
   return new DatabaseSync(path, {
     enableForeignKeyConstraints: true,
     enableDoubleQuotedStringLiterals: false,
@@ -258,10 +296,11 @@ export class Ledger {
       this.#db.exec(`
         PRAGMA trusted_schema = OFF;
         PRAGMA secure_delete = ON;
-        PRAGMA journal_mode = DELETE;
         PRAGMA synchronous = EXTRA;
         PRAGMA fullfsync = ON;
       `);
+      this.#transaction(() => this.#schemaVersion());
+      this.#db.exec('PRAGMA journal_mode = DELETE');
       this.#transaction(() => this.#initialize());
       this.#sql = this.#prepare();
     } catch (error) {
@@ -389,16 +428,22 @@ export class Ledger {
     }
   }
 
-  #initialize() {
+  #schemaVersion() {
     const version = this.#db.prepare('PRAGMA user_version').get().user_version;
-    if (version === SCHEMA_VERSION) {
-      return;
-    }
-    const objects = this.#db.prepare('SELECT COUNT(*) AS total FROM sqlite_schema').get().total;
-    if (version !== 0 || objects !== 0) {
+    const names = this.#db.prepare('SELECT name FROM sqlite_schema').all().map(({ name }) => name);
+    const supported = version === SCHEMA_VERSION
+      ? SCHEMA_OBJECTS.every((name) => names.includes(name))
+      : version === 0 && names.length === 0;
+    if (!supported) {
       throw new LedgerError('schema_unsupported', 'ledger database schema is unsupported');
     }
-    this.#db.exec(SCHEMA);
+    return version;
+  }
+
+  #initialize() {
+    if (this.#schemaVersion() !== SCHEMA_VERSION) {
+      this.#db.exec(SCHEMA);
+    }
   }
 
   #prepare() {

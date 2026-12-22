@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -60,7 +71,7 @@ function fixture(t, options = {}) {
     ledgers.forEach((ledger) => ledger.close());
     rmSync(directory, { recursive: true, force: true });
   });
-  return { clock, filename, open };
+  return { clock, directory, filename, open };
 }
 
 test('remember stores the route without text or display name', (t) => {
@@ -144,6 +155,54 @@ test('remember rejects malformed events', (t) => {
     assert.throws(() => ledger.remember(event, 'event-1'), code('event_invalid'));
   }
   assert.throws(() => ledger.remember(makeEvent(), ''), code('event_invalid'));
+});
+
+test('remember rejects impossible calendar dates, times and offsets', (t) => {
+  const { open } = fixture(t);
+  const ledger = open();
+  const impossible = [
+    '2027-02-29T12:00:00Z',
+    '2027-02-30T12:00:00Z',
+    '2027-04-31T12:00:00Z',
+    '2100-02-29T12:00:00Z',
+    '2027-00-10T12:00:00Z',
+    '2027-13-01T12:00:00Z',
+    '2027-01-00T12:00:00Z',
+    '2027-01-32T12:00:00Z',
+    '2027-01-01T24:00:00Z',
+    '2027-01-01T12:60:00Z',
+    '2027-01-01T12:00:60Z',
+    '2027-01-01T12:00:00+24:00',
+    '2027-01-01T12:00:00-00:60',
+    '9999-12-31T23:59:59-00:01',
+  ];
+  for (const value of impossible) {
+    for (const field of ['occurredAt', 'receivedAt']) {
+      const event = makeEvent({ [field]: value });
+      assert.throws(() => ledger.remember(event, 'event-1'), code('event_invalid'), `${field} ${value}`);
+    }
+  }
+  assert.equal(ledger.route(makeDelivery()), null);
+});
+
+test('leap days and equivalent offsets identify the same instant', (t) => {
+  const { clock, open } = fixture(t);
+  const ledger = open();
+  clock.now = Date.parse('2028-02-29T12:00:00.000Z');
+  const equivalent = [
+    '2028-02-29T12:00:00.123Z',
+    '2028-02-29T12:00:00.123456789Z',
+    '2028-03-01T01:30:00.123+13:30',
+    '2028-02-29T00:30:00.123-11:30',
+  ];
+  for (const occurredAt of equivalent) {
+    ledger.remember(makeEvent({ occurredAt, receivedAt: occurredAt }), 'event-1');
+  }
+  assert.equal(ledger.route(makeDelivery()).occurredAt, equivalent[0]);
+  assert.throws(
+    () => ledger.remember(makeEvent({ occurredAt: '2028-02-29T12:00:00.124Z' }), 'event-1'),
+    code('route_conflict'),
+  );
 });
 
 test('route and claim require every routing identity to match', (t) => {
@@ -438,10 +497,96 @@ test('unknown schemas are refused without modification', (t) => {
   const { filename, open } = fixture(t);
   const database = new DatabaseSync(filename);
   database.exec('CREATE TABLE unrelated (id INTEGER)');
+  chmodSync(filename, 0o600);
   assert.throws(open, code('schema_unsupported'));
   database.exec('DROP TABLE unrelated; PRAGMA user_version = 99');
   assert.throws(open, code('schema_unsupported'));
   database.close();
+});
+
+test('an unrelated database keeps its journal mode and bytes', (t) => {
+  const { filename, open } = fixture(t);
+  for (const version of [0, 1]) {
+    const database = new DatabaseSync(filename);
+    database.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS unrelated (id INTEGER);
+      PRAGMA user_version = ${version};
+    `);
+    database.close();
+    chmodSync(filename, 0o600);
+    const before = readFileSync(filename);
+    assert.throws(open, code('schema_unsupported'));
+    assert.deepEqual(readFileSync(filename), before);
+  }
+});
+
+test('a private file that is not a database is refused without modification', (t) => {
+  const { filename, open } = fixture(t);
+  const contents = 'synthetic unrelated notes\n';
+  writeFileSync(filename, contents, { mode: 0o600 });
+  assert.throws(open, /not a database/);
+  assert.equal(readFileSync(filename, 'utf8'), contents);
+});
+
+test('an empty private file and a linked parent directory are accepted', (t) => {
+  const { directory, filename, open } = fixture(t);
+  writeFileSync(filename, '', { mode: 0o600 });
+  const first = open();
+  first.remember(makeEvent(), 'event-1');
+  first.close();
+  const alias = join(directory, 'alias');
+  symlinkSync(directory, alias);
+  const ledger = new Ledger(join(alias, 'ledger.sqlite'), { now: () => START });
+  try {
+    assert.equal(ledger.route(makeDelivery()).threadId, 'thread-1');
+  } finally {
+    ledger.close();
+  }
+  assert.equal(statSync(filename).mode & 0o7777, 0o600);
+});
+
+test('existing files with other modes are refused without changing them', (t) => {
+  const { filename, open } = fixture(t);
+  open().close();
+  const before = readFileSync(filename);
+  for (const mode of [0o644, 0o640, 0o620, 0o604, 0o602, 0o700, 0o400]) {
+    chmodSync(filename, mode);
+    assert.throws(open, code('file_unsafe'), mode.toString(8));
+    assert.equal(statSync(filename).mode & 0o7777, mode);
+  }
+  chmodSync(filename, 0o600);
+  assert.deepEqual(readFileSync(filename), before);
+  open();
+});
+
+test('a file owned by another user is refused', (t) => {
+  const { filename, open } = fixture(t);
+  open().close();
+  const owner = statSync(filename).uid;
+  const mocked = t.mock.method(process, 'geteuid', () => owner + 1);
+  assert.throws(open, code('file_unsafe'));
+  mocked.mock.restore();
+  open();
+});
+
+test('links and directories are refused without touching their targets', (t) => {
+  const { directory, filename, open } = fixture(t);
+  const target = join(directory, 'target.sqlite');
+  symlinkSync(target, filename);
+  assert.throws(open, code('file_unsafe'));
+  assert.equal(existsSync(target), false);
+
+  new Ledger(target).close();
+  const before = readFileSync(target);
+  assert.throws(open, code('file_unsafe'));
+  rmSync(filename);
+  linkSync(target, filename);
+  assert.throws(open, code('file_unsafe'));
+  rmSync(filename);
+  mkdirSync(filename, { mode: 0o700 });
+  assert.throws(open, code('file_unsafe'));
+  assert.deepEqual(readFileSync(target), before);
 });
 
 test('close is idempotent and stops later operations', (t) => {

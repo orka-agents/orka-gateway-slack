@@ -368,11 +368,10 @@ export function createSlackAdapter({
     if (response?.ok !== true) {
       throw failedSend(response?.error);
     }
-    const postedThread = response.message?.thread_ts;
     if (
       response.channel !== channelId ||
       !matchesPattern(response.ts, TIMESTAMP) ||
-      (!isAbsent(postedThread) && postedThread !== threadId)
+      response.message?.thread_ts !== threadId
     ) {
       throw sendError("slack_send_unknown");
     }

@@ -52,15 +52,18 @@ const room = (overrides = {}) => ({
   ...overrides,
 });
 
+const postedReply = (request, overrides = {}) => ({
+  ok: true,
+  channel: request.channel,
+  ts: timestampAt(5),
+  message: { thread_ts: request.thread_ts },
+  ...overrides,
+});
+
 const fakeClient = ({
   info = async () => ({ ok: true, channel: room() }),
   members = async () => ({ ok: true, members: [ALICE, BLAKE, BOT] }),
-  postMessage = async (request) => ({
-    ok: true,
-    channel: request.channel,
-    ts: timestampAt(5),
-    message: { thread_ts: request.thread_ts },
-  }),
+  postMessage = async (request) => postedReply(request),
   ...rest
 } = {}) => {
   const calls = { info: [], members: [], postMessage: [] };
@@ -443,6 +446,28 @@ test("posts inert plain text only to the original thread", async () => {
   ]);
 });
 
+const confirmedThreads = {
+  "a new thread": { event: {}, threadId: TS },
+  "an existing thread": { event: { thread_ts: ROOT_TS }, threadId: ROOT_TS },
+};
+
+for (const [name, { event, threadId }] of Object.entries(confirmedThreads)) {
+  test(`confirms a reply that Slack reports in ${name}`, async () => {
+    const client = fakeClient({
+      postMessage: async (request) =>
+        postedReply(request, { message: { thread_ts: threadId } }),
+    });
+    const adapter = createAdapter(client);
+    const route = routeFor(adapter, event);
+    assert.equal(
+      await adapter.send(route, deliveryFor(route)),
+      timestampAt(5),
+    );
+    assert.equal(client.calls.postMessage.length, 1);
+    assert.equal(client.calls.postMessage[0].thread_ts, threadId);
+  });
+}
+
 for (const field of ["accountId", "contextId", "threadId", "replyTarget"]) {
   test(`refuses a delivery with a different or missing ${field}`, async () => {
     const client = fakeClient();
@@ -525,18 +550,28 @@ const ambiguousSends = {
     throw providerError({ data: { error: "not_in_channel" } });
   },
   "an empty response": async () => undefined,
-  "a missing message identifier": async () => ({ ok: true, channel: CHANNEL }),
-  "another response channel": async () => ({
-    ok: true,
-    channel: "C0OTHER",
-    ts: TS,
-  }),
-  "another response thread": async () => ({
-    ok: true,
-    channel: CHANNEL,
-    ts: TS,
-    message: { thread_ts: ROOT_TS },
-  }),
+  "a missing message identifier": async (request) =>
+    postedReply(request, { ts: undefined }),
+  "a malformed message identifier": async (request) =>
+    postedReply(request, { ts: "posted" }),
+  "a missing response channel": async (request) =>
+    postedReply(request, { channel: undefined }),
+  "another response channel": async (request) =>
+    postedReply(request, { channel: "C0OTHER" }),
+  "a missing response message": async (request) =>
+    postedReply(request, { message: undefined }),
+  "a null response message": async (request) =>
+    postedReply(request, { message: null }),
+  "a missing response thread": async (request) =>
+    postedReply(request, { message: {} }),
+  "a null response thread": async (request) =>
+    postedReply(request, { message: { thread_ts: null } }),
+  "a non-string response thread": async (request) =>
+    postedReply(request, { message: { thread_ts: Number(request.thread_ts) } }),
+  "a response thread outside the message": async (request) =>
+    postedReply(request, { message: {}, thread_ts: request.thread_ts }),
+  "another response thread": async (request) =>
+    postedReply(request, { message: { thread_ts: ROOT_TS } }),
 };
 
 for (const [name, postMessage] of Object.entries(ambiguousSends)) {

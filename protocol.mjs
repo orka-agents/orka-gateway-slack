@@ -76,6 +76,7 @@ const CONTROL = /\p{Cc}/u;
 const CONTROL_EXCEPT_TEXT_WHITESPACE = /[^\P{Cc}\t\n\r]/u;
 const METADATA_KEY = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const GRANT_REFERENCE_KEY = 'gatewayGrantRef';
+const REPLY_GATE_KEY = 'orkaReplyGate';
 const WHITE_SPACE = /[\p{White_Space}]/u;
 const JSON_WHITE_SPACE = new Set([' ', '\t', '\n', '\r']);
 const TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d{1,9}))?(?:Z|([+-])([01]\d|2[0-3]):([0-5]\d))$/;
@@ -284,10 +285,17 @@ function normalizeMetadata(fields) {
     if (key.length > LIMITS.metadataKeyBytes || !METADATA_KEY.test(key)) {
       fail('invalid_key', 'metadata');
     }
+    if (key === REPLY_GATE_KEY && rawKey !== key) {
+      fail('invalid_key', 'metadata');
+    }
     if (normalized.has(key)) {
       fail('duplicate_field', 'metadata');
     }
-    normalized.set(key, boundedLine(rawValue, LIMITS.metadataValueBytes, 'metadata'));
+    const value = boundedLine(rawValue, LIMITS.metadataValueBytes, 'metadata');
+    if (key === REPLY_GATE_KEY && rawValue !== value) {
+      fail('invalid_characters', 'metadata');
+    }
+    normalized.set(key, value);
   }
   if (normalized.size === 0) {
     return undefined;
@@ -314,7 +322,7 @@ function normalizeReference(value, field) {
   ]);
 }
 
-function normalizeTimestamp(value, field) {
+export function normalizeTimestamp(value, field) {
   if (value === undefined) {
     return undefined;
   }
