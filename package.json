@@ -1,0 +1,17 @@
+{
+  "name": "orka-gateway-slack",
+  "version": "0.1.0-preview.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": "./host.mjs",
+  "scripts": {
+    "test": "node --test *.test.mjs"
+  },
+  "devDependencies": {
+    "@slack/bolt": "5.2.1",
+    "@slack/web-api": "8.10.0"
+  }
+}
