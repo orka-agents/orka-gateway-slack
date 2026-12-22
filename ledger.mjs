@@ -67,13 +67,27 @@ const SCHEMA = `
   CREATE INDEX deliveries_event_id ON deliveries (event_id, terminal);
   PRAGMA user_version = ${SCHEMA_VERSION};
 `;
-const SCHEMA_OBJECTS = [
-  'meta',
-  'routes',
-  'routes_occurred_at',
-  'deliveries',
-  'deliveries_event_id',
-];
+
+function schemaDefinition(db) {
+  const rows = db.prepare(`
+    SELECT type, name, tbl_name, sql FROM sqlite_schema
+    WHERE name NOT GLOB 'sqlite_*'
+    ORDER BY type, name
+  `).all();
+  return JSON.stringify(rows);
+}
+
+function expectedSchema() {
+  const reference = new DatabaseSync(':memory:');
+  try {
+    reference.exec(SCHEMA);
+    return schemaDefinition(reference);
+  } finally {
+    reference.close();
+  }
+}
+
+let knownSchema;
 
 export const ROUTE_TTL_MS = 72 * HOUR_MS;
 export const RETENTION_MS = 30 * 24 * HOUR_MS;
@@ -430,10 +444,9 @@ export class Ledger {
 
   #schemaVersion() {
     const version = this.#db.prepare('PRAGMA user_version').get().user_version;
-    const names = this.#db.prepare('SELECT name FROM sqlite_schema').all().map(({ name }) => name);
     const supported = version === SCHEMA_VERSION
-      ? SCHEMA_OBJECTS.every((name) => names.includes(name))
-      : version === 0 && names.length === 0;
+      ? schemaDefinition(this.#db) === (knownSchema ??= expectedSchema())
+      : version === 0 && !this.#db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
     if (!supported) {
       throw new LedgerError('schema_unsupported', 'ledger database schema is unsupported');
     }

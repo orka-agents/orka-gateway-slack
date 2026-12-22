@@ -57,7 +57,9 @@ function isRecord(value) {
 
 function isSafeIdentity(value) {
   return typeof value === 'string'
-    && value.trim() !== ''
+    && value.isWellFormed()
+    && value !== ''
+    && value === value.trim()
     && Buffer.byteLength(value) <= MAX_IDENTITY_BYTES
     && !CONTROL_PATTERN.test(value);
 }

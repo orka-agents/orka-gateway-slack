@@ -235,6 +235,9 @@ test('postEvent rejects malformed acknowledgements', async (t) => {
     [`${JSON.stringify(valid)} {}`, {}],
     [{ ...valid, status: 'delivered' }, {}],
     [{ ...valid, eventId: '' }, {}],
+    [{ ...valid, eventId: ' gev-synthetic' }, {}],
+    [{ ...valid, eventId: 'gev-synthetic ' }, {}],
+    [{ ...valid, eventId: '\ud800' }, {}],
     [{ ...valid, eventId: 'x'.repeat(257) }, {}],
     [{ ...valid, eventId: 'line\nbreak' }, {}],
     [{ status: 'accepted', state: 'Queued' }, {}],
@@ -526,6 +529,8 @@ test('handler hides delivery failures and invalid receipts', async (t) => {
     async () => undefined,
     async () => ({ status: 'sent', providerMessageId: secret }),
     async () => ({ status: 'delivered' }),
+    async () => ({ status: 'delivered', providerMessageId: ' padded ' }),
+    async () => ({ status: 'delivered', providerMessageId: '\ud800' }),
     async () => ({ status: 'delivered', providerMessageId: `${secret}\n` }),
     async () => ({ status: 'retryableError', message: secret.repeat(100) }),
   ];

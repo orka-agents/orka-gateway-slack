@@ -597,3 +597,20 @@ test('close is idempotent and stops later operations', (t) => {
   ledger.close();
   assert.throws(() => ledger.claim(makeDelivery()));
 });
+
+for (const [name, change] of [
+  ['index columns', 'DROP INDEX deliveries_event_id; CREATE INDEX deliveries_event_id ON deliveries (event_id)'],
+  ['extra column', 'ALTER TABLE routes ADD COLUMN extra TEXT'],
+  ['trigger', 'CREATE TRIGGER changed AFTER INSERT ON routes BEGIN SELECT 1; END'],
+]) {
+  test(`the ledger rejects a changed schema with the same version and ${name}`, (t) => {
+    const { filename, open } = fixture(t);
+    open().close();
+    const db = new DatabaseSync(filename);
+    db.exec(change);
+    db.close();
+    const before = readFileSync(filename);
+    assert.throws(open, code('schema_unsupported'));
+    assert.deepEqual(readFileSync(filename), before);
+  });
+}
